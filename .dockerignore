@@ -1,0 +1,8 @@
+target/
+local.properties
+.env
+.settings/
+.classpath
+.project
+.factorypath
+HELP.md
