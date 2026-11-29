@@ -1,0 +1,14 @@
+# Copiar como local.properties (no se sube a GitHub) y poner los valores de tu compu.
+# En la nube estas claves van como variables de entorno del proveedor (ver README.md).
+
+DB_PASSWORD=tu_contrasena_de_postgres
+# La misma llave de ms-autenticacion (pedirla a David por privado)
+JWT_SECRET=pedir_a_david
+
+EUREKA_ENABLED=true
+EUREKA_URL=http://localhost:8761/eureka/
+EUREKA_IP=127.0.0.1
+
+# Servicios de David (o los simuladores de esta compu)
+USUARIOS_URL=http://localhost:8081
+AGENDA_URL=http://localhost:8086
