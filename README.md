@@ -36,9 +36,13 @@ Spring Boot 4.1 · Java 25 · PostgreSQL · Eureka · OpenFeign · Spring Securi
 
 Opcionales: `INSCRIPCIONES_URL` y `NOTIFICACIONES_URL` (si no, se buscan en Eureka), `NOTIFICAR_INSCRITOS`, `MODO_INDEPENDIENTE`.
 
-## Desplegar en Render (Docker, gratis)
+## Desplegado en Render (Docker, gratis)
 
-1. New › Web Service › conectar este repositorio. Render detecta el `Dockerfile`.
+Direccion: https://ms-eventos-3ros.onrender.com (servicio `ms-eventos`, plan Free, region Oregon).
+Usa los servicios de David en la nube: `USUARIOS_URL` y `AGENDA_URL` con sus direcciones publicas.
+
+1. New › Web Service › conectar este repositorio (instalar antes la app de Render en GitHub para la cuenta
+   Ro-ob1, *Only select repositories* › `ms-eventos`). Render detecta el `Dockerfile`.
 2. Plan **Free**. En *Environment* poner las variables de arriba.
 3. *Health Check Path*: `/actuator/health`.
 4. Después del primer despliegue, copiar la dirección (`ms-eventos-xxxx.onrender.com`) en `EUREKA_HOSTNAME`.
