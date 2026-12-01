@@ -448,7 +448,7 @@ public class EventoServiceImpl implements EventoService {
 			// (23 nov 2026) Si el evento se registro sin lugar y David se lo aparto en la Agenda, el lugar es el de su
 			// reserva (antes se mandaba el espacio vacio y la agenda respondia 400 "Faltan datos de la reserva")
 			Long lugar = evento.getEspacio() != null ? evento.getEspacio() : actual.getEspacioId();
-			// "Al aire libre" tambien sale de ese lugar (lo necesita Clima), no del valor guardado
+			// "Al aire libre" tambien sale de ese lugar, no del valor guardado
 			Boolean aireLibre = esAlAireLibreReal(evento);
 			guardado = moverReservas(evento, List.of(actual), lugar, fecha, horaInicio, horaFin,
 					EstadoEvento.REPROGRAMADO, aireLibre);
@@ -1046,18 +1046,18 @@ public class EventoServiceImpl implements EventoService {
 
 	// Reglas del cambio de estado (flujo del clima del PDF):
 	// - no se vuelve a PROGRAMADO
-	// - EN_RIESGO solo en eventos al aire libre
+	// - EN_RIESGO en cualquier evento, al aire libre o techado (1 dic 2026; antes solo al aire libre)
 	// - MANTENIDO solo desde EN_RIESGO
 	private void validarTransicion(Evento evento, EstadoEvento nuevo) {
 		if (nuevo == EstadoEvento.PROGRAMADO) {
 			throw new ResponseStatusException(HttpStatus.CONFLICT,
 					"Un evento no puede volver al estado PROGRAMADO");
 		}
-		// Antes: if (nuevo == EstadoEvento.EN_RIESGO && !Boolean.TRUE.equals(evento.getEsAlAireLibre())) {
-		if (nuevo == EstadoEvento.EN_RIESGO && !Boolean.TRUE.equals(esAlAireLibreReal(evento))) {
-			throw new ResponseStatusException(HttpStatus.CONFLICT,
-					"Solo un evento al aire libre puede pasar a EN_RIESGO");
-		}
+		// (1 dic 2026) El aviso de riesgo por clima llega a todos los eventos, tambien a los de un espacio techado
+		// if (nuevo == EstadoEvento.EN_RIESGO && !Boolean.TRUE.equals(esAlAireLibreReal(evento))) {
+		//	throw new ResponseStatusException(HttpStatus.CONFLICT,
+		//			"Solo un evento al aire libre puede pasar a EN_RIESGO");
+		// }
 		if (nuevo == EstadoEvento.MANTENIDO && evento.getEstado() != EstadoEvento.EN_RIESGO) {
 			throw new ResponseStatusException(HttpStatus.CONFLICT,
 					"Un evento solo puede pasar a MANTENIDO cuando esta EN_RIESGO (estado actual: " + evento.getEstado() + ")");
@@ -1065,7 +1065,7 @@ public class EventoServiceImpl implements EventoService {
 	}
 
 	// Si el evento se registro sin lugar y luego le apartaron uno en la Agenda, "al aire libre" sale del espacio
-	// de su reserva (asi Clima puede marcarlo en riesgo); si tiene lugar propio, el guardado
+	// de su reserva; si tiene lugar propio, el guardado (se usa al reprogramar)
 	private Boolean esAlAireLibreReal(Evento evento) {
 		if (evento.getEspacio() != null) {
 			return evento.getEsAlAireLibre();
