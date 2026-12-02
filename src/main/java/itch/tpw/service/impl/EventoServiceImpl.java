@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Function;
@@ -71,6 +72,14 @@ public class EventoServiceImpl implements EventoService {
 		hilo.setDaemon(true);
 		return hilo;
 	});
+	// (2 dic 2026) Los nombres de categorias y espacios casi no cambian: se recuerdan 5 minutos para no pedirlos
+	// en cada lista (ms-categorias tarda ~1 s por consulta). Si se renombra uno, la lista lo muestra en <= 5 min
+	private static final long VIGENCIA_NOMBRES_MS = 5 * 60 * 1000;
+	private static final Map<Long, NombreRecordado> CATEGORIAS_RECORDADAS = new ConcurrentHashMap<>();
+	private static final Map<Long, NombreRecordado> ESPACIOS_RECORDADOS = new ConcurrentHashMap<>();
+
+	private record NombreRecordado(String nombre, long hasta) {
+	}
 	// Un evento de varios dias dura como maximo 31 dias (misma regla que ms-agenda)
 	private static final int DIAS_MAXIMOS = 31;
 	// Horario institucional de los eventos (22 nov 2026): de 07:00 a 21:00, el mismo rango que dibuja la Agenda de David.
@@ -793,9 +802,12 @@ public class EventoServiceImpl implements EventoService {
 		Map<Long, CompletableFuture<String>> espacios = new HashMap<>();
 		Map<Long, CompletableFuture<String>> organizadores = new HashMap<>();
 		for (EventoDto evento : eventos) {
-			pedirNombre(categorias, evento.getCategoria(), id -> categoriaClient.getCategoriaById(id).getNombre());
-			pedirNombre(espacios, evento.getEspacio(), id -> espacioClient.getEspacioById(id).getNombre());
-			pedirNombre(organizadores, evento.getOrganizador(), id -> {
+			pedirNombre(categorias, evento.getCategoria(), CATEGORIAS_RECORDADAS,
+					id -> categoriaClient.getCategoriaById(id).getNombre());
+			pedirNombre(espacios, evento.getEspacio(), ESPACIOS_RECORDADOS,
+					id -> espacioClient.getEspacioById(id).getNombre());
+			// El organizador no se recuerda: se pide siempre a ms-usuarios
+			pedirNombre(organizadores, evento.getOrganizador(), null, id -> {
 				UsuarioDto usuario = obtenerUsuario(id);
 				if (usuario == null) {
 					return null;
@@ -810,14 +822,28 @@ public class EventoServiceImpl implements EventoService {
 		}
 	}
 
-	// Lanza la consulta del nombre una sola vez por id; si falla, el nombre queda en null
-	private void pedirNombre(Map<Long, CompletableFuture<String>> pedidos, Long id, Function<Long, String> consulta) {
+	// Lanza la consulta del nombre una sola vez por id; si falla, el nombre queda en null.
+	// Con recordados (puede ser null), primero se usa el nombre guardado si sigue vigente
+	private void pedirNombre(Map<Long, CompletableFuture<String>> pedidos, Long id,
+			Map<Long, NombreRecordado> recordados, Function<Long, String> consulta) {
 		if (id == null || pedidos.containsKey(id)) {
 			return;
 		}
+		if (recordados != null) {
+			NombreRecordado guardado = recordados.get(id);
+			if (guardado != null && guardado.hasta() > System.currentTimeMillis()) {
+				pedidos.put(id, CompletableFuture.completedFuture(guardado.nombre()));
+				return;
+			}
+		}
 		pedidos.put(id, enParalelo(() -> {
 			try {
-				return consulta.apply(id);
+				String nombre = consulta.apply(id);
+				// Solo se recuerda un nombre real; si no existe o el servicio fallo, se vuelve a pedir la proxima vez
+				if (recordados != null && nombre != null) {
+					recordados.put(id, new NombreRecordado(nombre, System.currentTimeMillis() + VIGENCIA_NOMBRES_MS));
+				}
+				return nombre;
 			} catch (RuntimeException e) {
 				return null;
 			}
