@@ -12,6 +12,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -21,6 +25,8 @@ import java.util.stream.Collectors;
 // import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.server.ResponseStatusException;
 
 import feign.FeignException;
@@ -58,6 +64,13 @@ public class EventoServiceImpl implements EventoService {
 	private static final DateTimeFormatter FORMATO_HORA = DateTimeFormatter.ofPattern("HH:mm");
 	private static final Pattern CAMPO_MESSAGE = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
 	private static final ZoneId ZONA = ZoneId.of("America/Mexico_City");
+	// (2 dic 2026) Hilos para pedir a los otros servicios al mismo tiempo: antes se pedia uno por uno
+	// (los nombres y una reserva por evento) y la lista de 11 eventos tardaba ~7.5 s en la nube
+	private static final ExecutorService CONSULTAS = Executors.newFixedThreadPool(16, tarea -> {
+		Thread hilo = new Thread(tarea, "consultas-eventos");
+		hilo.setDaemon(true);
+		return hilo;
+	});
 	// Un evento de varios dias dura como maximo 31 dias (misma regla que ms-agenda)
 	private static final int DIAS_MAXIMOS = 31;
 	// Horario institucional de los eventos (22 nov 2026): de 07:00 a 21:00, el mismo rango que dibuja la Agenda de David.
@@ -773,46 +786,59 @@ public class EventoServiceImpl implements EventoService {
 	}
 
 	// Pide a los otros servicios el nombre de la categoria, el espacio y el organizador de cada evento.
-	// Si un servicio no responde, esos nombres quedan en null
+	// Si un servicio no responde (o el registro ya no existe), esos nombres quedan en null.
+	// (2 dic 2026) Las consultas se hacen al mismo tiempo (una por cada id distinto), no una por una
 	private void completarNombres(List<EventoDto> eventos) {
-		Map<Long, String> categorias = new HashMap<>();
-		Map<Long, String> espacios = new HashMap<>();
-		Map<Long, String> organizadores = new HashMap<>();
-		boolean[] caidos = new boolean[3];
+		Map<Long, CompletableFuture<String>> categorias = new HashMap<>();
+		Map<Long, CompletableFuture<String>> espacios = new HashMap<>();
+		Map<Long, CompletableFuture<String>> organizadores = new HashMap<>();
 		for (EventoDto evento : eventos) {
-			evento.setCategoriaNombre(nombreDe(categorias, evento.getCategoria(), caidos, 0,
-					id -> categoriaClient.getCategoriaById(id).getNombre()));
-			evento.setEspacioNombre(nombreDe(espacios, evento.getEspacio(), caidos, 1,
-					id -> espacioClient.getEspacioById(id).getNombre()));
-			evento.setOrganizadorNombre(nombreDe(organizadores, evento.getOrganizador(), caidos, 2, id -> {
+			pedirNombre(categorias, evento.getCategoria(), id -> categoriaClient.getCategoriaById(id).getNombre());
+			pedirNombre(espacios, evento.getEspacio(), id -> espacioClient.getEspacioById(id).getNombre());
+			pedirNombre(organizadores, evento.getOrganizador(), id -> {
 				UsuarioDto usuario = obtenerUsuario(id);
 				if (usuario == null) {
 					return null;
 				}
 				return usuario.getApellidos() == null ? usuario.getNombre() : usuario.getNombre() + " " + usuario.getApellidos();
-			}));
+			});
+		}
+		for (EventoDto evento : eventos) {
+			evento.setCategoriaNombre(nombreDe(categorias, evento.getCategoria()));
+			evento.setEspacioNombre(nombreDe(espacios, evento.getEspacio()));
+			evento.setOrganizadorNombre(nombreDe(organizadores, evento.getOrganizador()));
 		}
 	}
 
-	private String nombreDe(Map<Long, String> consultados, Long id, boolean[] caidos, int servicio,
-			Function<Long, String> consulta) {
-		if (id == null || caidos[servicio]) {
-			return null;
+	// Lanza la consulta del nombre una sola vez por id; si falla, el nombre queda en null
+	private void pedirNombre(Map<Long, CompletableFuture<String>> pedidos, Long id, Function<Long, String> consulta) {
+		if (id == null || pedidos.containsKey(id)) {
+			return;
 		}
-		if (consultados.containsKey(id)) {
-			return consultados.get(id);
-		}
-		String nombre = null;
-		try {
-			nombre = consulta.apply(id);
-		} catch (FeignException.NotFound e) {
-			// el registro ya no existe: su nombre queda en null
-		} catch (RuntimeException e) {
-			// el servicio no responde: no se vuelve a intentar con los demas eventos de esta consulta
-			caidos[servicio] = true;
-		}
-		consultados.put(id, nombre);
-		return nombre;
+		pedidos.put(id, enParalelo(() -> {
+			try {
+				return consulta.apply(id);
+			} catch (RuntimeException e) {
+				return null;
+			}
+		}));
+	}
+
+	private String nombreDe(Map<Long, CompletableFuture<String>> pedidos, Long id) {
+		return id == null ? null : pedidos.get(id).join();
+	}
+
+	// Ejecuta la consulta en otro hilo con los datos de la misma peticion, para que Feign reenvie el token
+	private <T> CompletableFuture<T> enParalelo(Supplier<T> consulta) {
+		RequestAttributes peticion = RequestContextHolder.getRequestAttributes();
+		return CompletableFuture.supplyAsync(() -> {
+			RequestContextHolder.setRequestAttributes(peticion);
+			try {
+				return consulta.get();
+			} finally {
+				RequestContextHolder.resetRequestAttributes();
+			}
+		}, CONSULTAS);
 	}
 
 	private Evento buscarEvento(Long id) {
@@ -855,22 +881,30 @@ public class EventoServiceImpl implements EventoService {
 	}
 
 	// La lista tambien trae fecha y horario (antes solo el detalle): una consulta a la agenda por evento.
-	// Si la agenda no responde, se deja de preguntar por los demas (para no esperar varios segundos por evento)
-	// y sus fechas quedan en null
+	// (2 dic 2026) Las consultas a la agenda se hacen al mismo tiempo; antes se hacian una por una y la lista
+	// tardaba varios segundos. Si la agenda no responde, las fechas de esos eventos quedan en null
 	private List<EventoDto> conHorarios(List<EventoDto> eventos) {
-		for (EventoDto evento : eventos) {
+		List<CompletableFuture<List<ReservaDto>>> pedidos = eventos.stream()
+				.map(evento -> enParalelo(() -> reservasDe(evento.getId())))
+				.collect(Collectors.toList());
+		for (int i = 0; i < eventos.size(); i++) {
+			List<ReservaDto> reservas;
 			try {
-				ponerHorario(evento);
-			} catch (FeignException e) {
-				break;
+				reservas = pedidos.get(i).join();
+			} catch (CompletionException e) {
+				continue;
 			}
+			ponerHorario(eventos.get(i), reservas);
 		}
 		return eventos;
 	}
 
 	// Llena fecha, fechaFin, horaInicio y horaFin con las reservas del evento (lanza FeignException si la agenda falla)
 	private void ponerHorario(EventoDto evento) {
-		List<ReservaDto> reservas = reservasDe(evento.getId());
+		ponerHorario(evento, reservasDe(evento.getId()));
+	}
+
+	private void ponerHorario(EventoDto evento, List<ReservaDto> reservas) {
 		// Antes se tomaba una sola reserva:
 		// ReservaDto reserva = reservas.stream().filter(r -> !"LIBERADA".equals(r.getEstado())).findFirst()
 		//		.orElse(reservas.isEmpty() ? null : reservas.get(reservas.size() - 1));
