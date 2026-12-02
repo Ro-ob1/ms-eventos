@@ -80,6 +80,10 @@ public class EventoServiceImpl implements EventoService {
 
 	private record NombreRecordado(String nombre, long hasta) {
 	}
+	// (2 dic 2026) Si la agenda no responde, durante 1 minuto la lista ya no la espera (los eventos salen sin fecha);
+	// antes cada carga de la lista esperaba los 10 s del read-timeout
+	private static final long PAUSA_AGENDA_CAIDA_MS = 60 * 1000;
+	private static volatile long agendaCaidaHasta = 0;
 	// Un evento de varios dias dura como maximo 31 dias (misma regla que ms-agenda)
 	private static final int DIAS_MAXIMOS = 31;
 	// Horario institucional de los eventos (22 nov 2026): de 07:00 a 21:00, el mismo rango que dibuja la Agenda de David.
@@ -910,6 +914,9 @@ public class EventoServiceImpl implements EventoService {
 	// (2 dic 2026) Las consultas a la agenda se hacen al mismo tiempo; antes se hacian una por una y la lista
 	// tardaba varios segundos. Si la agenda no responde, las fechas de esos eventos quedan en null
 	private List<EventoDto> conHorarios(List<EventoDto> eventos) {
+		if (System.currentTimeMillis() < agendaCaidaHasta) {
+			return eventos;
+		}
 		List<CompletableFuture<List<ReservaDto>>> pedidos = eventos.stream()
 				.map(evento -> enParalelo(() -> reservasDe(evento.getId())))
 				.collect(Collectors.toList());
@@ -918,6 +925,9 @@ public class EventoServiceImpl implements EventoService {
 			try {
 				reservas = pedidos.get(i).join();
 			} catch (CompletionException e) {
+				if (e.getCause() instanceof FeignException falla && agendaNoResponde(falla)) {
+					agendaCaidaHasta = System.currentTimeMillis() + PAUSA_AGENDA_CAIDA_MS;
+				}
 				continue;
 			}
 			ponerHorario(eventos.get(i), reservas);
